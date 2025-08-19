@@ -3504,6 +3504,11 @@ export class CommandCenter {
 					await this.handleWorktreeConflict(worktree.path, message);
 					return;
 				}
+
+				if (choice.refRemote) {
+					branch = await this.promptForBranchName(repository, undefined, choice.refName.replace(`${choice.refRemote}/`, ''));
+				}
+
 				commitish = choice.refName;
 			}
 		}
