@@ -47,7 +47,7 @@ import { GroupModelChangeKind } from '../../../common/editor.js';
 import { EditorInput } from '../../../common/editor/editorInput.js';
 import { Extensions, IEditableData, IViewContainersRegistry, IViewDescriptor, IViewDescriptorService, IViewsRegistry, ViewContainerLocation } from '../../../common/views.js';
 import { IEditorGroup, IEditorGroupsService } from '../../../services/editor/common/editorGroupsService.js';
-import { IEditorService } from '../../../services/editor/common/editorService.js';
+import { IEditorService, ACTIVE_GROUP } from '../../../services/editor/common/editorService.js';
 import { IExtensionService } from '../../../services/extensions/common/extensions.js';
 import { IWorkbenchLayoutService } from '../../../services/layout/browser/layoutService.js';
 import { IChatSessionItem, IChatSessionItemProvider, IChatSessionsExtensionPoint, IChatSessionsService, ChatSessionStatus } from '../common/chatSessionsService.js';
@@ -58,6 +58,7 @@ import { ChatAgentLocation, ChatConfiguration } from '../common/constants.js';
 import { IChatWidget, IChatWidgetService } from './chat.js';
 import { IChatEditorOptions } from './chatEditor.js';
 import { ChatEditorInput } from './chatEditorInput.js';
+import { IChatDetail, IChatService } from '../common/chatService.js';
 import './media/chatSessions.css';
 import { InputBox, MessageType } from '../../../../base/browser/ui/inputbox/inputBox.js';
 import Severity from '../../../../base/common/severity.js';
@@ -81,6 +82,18 @@ function getSessionItemContextOverlay(session: IChatSessionItem, provider?: ICha
 	}
 
 	return overlay;
+}
+
+// Special parent item for chat history
+interface IChatHistoryParentItem extends IChatSessionItem {
+	readonly type: 'history-parent';
+	readonly historyItems: IChatDetail[];
+}
+
+// Individual historical chat session item
+interface IChatHistoryItem extends IChatSessionItem {
+	readonly type: 'history-item';
+	readonly historyDetail: IChatDetail;
 }
 
 // Extended interface for local chat session items that includes editor information or widget information
@@ -162,6 +175,7 @@ class LocalChatSessionsProvider extends Disposable implements IChatSessionItemPr
 	constructor(
 		@IEditorGroupsService private readonly editorGroupService: IEditorGroupsService,
 		@IChatWidgetService private readonly chatWidgetService: IChatWidgetService,
+		@IChatService private readonly chatService: IChatService,
 	) {
 		super();
 
@@ -312,8 +326,8 @@ class LocalChatSessionsProvider extends Disposable implements IChatSessionItemPr
 		}));
 	}
 
-	async provideChatSessionItems(token: CancellationToken): Promise<ILocalChatSessionItem[]> {
-		const sessions: ILocalChatSessionItem[] = [];
+	async provideChatSessionItems(token: CancellationToken): Promise<IChatSessionItem[]> {
+		const sessions: IChatSessionItem[] = [];
 		// Create a map to quickly find editors by their key
 		const editorMap = new Map<string, { editor: EditorInput; group: IEditorGroup }>();
 
@@ -355,6 +369,48 @@ class LocalChatSessionsProvider extends Disposable implements IChatSessionItemPr
 				});
 			}
 		});
+
+		// Add history parent item if there's history available
+		try {
+			const allHistory = await this.chatService.getHistory();
+			// Filter out active sessions to avoid duplicates
+			const activeSessionIds = new Set<string>();
+			
+			// Collect session IDs from current chat widget
+			if (chatWidget?.viewModel?.model.sessionId) {
+				activeSessionIds.add(chatWidget.viewModel.model.sessionId);
+			}
+			
+			// Collect session IDs from current editors
+			this.editorOrder.forEach((editorKey) => {
+				const editorInfo = editorMap.get(editorKey);
+				if (editorInfo?.editor instanceof ChatEditorInput && editorInfo.editor.sessionId) {
+					activeSessionIds.add(editorInfo.editor.sessionId);
+				}
+			});
+
+			// Filter out active sessions from history
+			const historyItems = allHistory.filter(item => !activeSessionIds.has(item.sessionId));
+			
+			if (historyItems.length > 0) {
+				// Sort history by last message date (most recent first)
+				historyItems.sort((a, b) => (b.lastMessageDate ?? 0) - (a.lastMessageDate ?? 0));
+				
+				// Add history parent item
+				const historyParent: IChatHistoryParentItem = {
+					id: 'chat-history-parent',
+					label: nls.localize('chat.sessions.previousChats', "Previous Chats ({0})", historyItems.length),
+					description: nls.localize('chat.sessions.historyParent.description', "Expand to view chat history"),
+					iconPath: Codicon.history,
+					type: 'history-parent',
+					historyItems: historyItems
+				};
+				sessions.push(historyParent);
+			}
+		} catch (error) {
+			// Log error but continue without history
+			console.error('Failed to load chat history:', error);
+		}
 
 		return sessions;
 	}
@@ -549,8 +605,17 @@ class SessionsDataSource implements IAsyncDataSource<IChatSessionItemProvider, C
 	) { }
 
 	hasChildren(element: IChatSessionItemProvider | ChatSessionItemWithProvider): boolean {
-		// Only the provider (root) has children
-		return element === this.provider;
+		// Provider (root) has children
+		if (element === this.provider) {
+			return true;
+		}
+		
+		// History parent items have children (the individual history items)
+		if ('type' in element && element.type === 'history-parent') {
+			return true;
+		}
+		
+		return false;
 	}
 
 	async getChildren(element: IChatSessionItemProvider | ChatSessionItemWithProvider): Promise<ChatSessionItemWithProvider[]> {
@@ -562,6 +627,21 @@ class SessionsDataSource implements IAsyncDataSource<IChatSessionItemProvider, C
 				return [];
 			}
 		}
+		
+		// If this is a history parent, return its children
+		if ('type' in element && element.type === 'history-parent') {
+			const historyParent = element as IChatHistoryParentItem & { provider: IChatSessionItemProvider };
+			return historyParent.historyItems.map(historyDetail => ({
+				id: `history-${historyDetail.sessionId}`,
+				label: historyDetail.title,
+				description: nls.localize('chat.sessions.historicalSession', "Previous chat"),
+				iconPath: Codicon.history,
+				type: 'history-item',
+				historyDetail: historyDetail,
+				provider: this.provider
+			} as IChatHistoryItem & { provider: IChatSessionItemProvider }));
+		}
+		
 		return [];
 	}
 }
@@ -979,8 +1059,9 @@ class SessionsViewPane extends ViewPane {
 		return this._isEmpty;
 	}
 
-	private isLocalChatSessionItem(item: IChatSessionItem): item is ILocalChatSessionItem {
-		return ('editor' in item && 'group' in item) || ('widget' in item && 'sessionType' in item);
+	private isLocalChatSessionItem(item: IChatSessionItem): boolean {
+		const sessionWithProvider = item as ChatSessionItemWithProvider;
+		return sessionWithProvider.provider?.chatSessionType === 'local';
 	}
 
 	public refreshTree(): void {
@@ -1152,11 +1233,34 @@ class SessionsViewPane extends ViewPane {
 			const element = e.element as ChatSessionItemWithProvider;
 
 			if (element && this.isLocalChatSessionItem(element)) {
-				if (element.sessionType === 'editor' && element.editor && element.group) {
+				// Handle historical chat sessions (children of history parent)
+				if ('type' in element && element.type === 'history-item') {
+					const historyItem = element as IChatHistoryItem;
+					const options: IChatEditorOptions = {
+						target: { sessionId: historyItem.historyDetail.sessionId },
+						pinned: true,
+						preferredTitle: historyItem.historyDetail.title
+					};
+					await this.editorService.openEditor({
+						resource: ChatEditorInput.getNewEditorUri(),
+						options,
+					}, ACTIVE_GROUP);
+					return;
+				}
+
+				// Handle history parent item - do nothing on click (just expand/collapse)
+				if ('type' in element && element.type === 'history-parent') {
+					// The tree view will handle expand/collapse automatically
+					return;
+				}
+
+				// Handle regular local sessions
+				const localItem = element as ILocalChatSessionItem;
+				if ('sessionType' in localItem && localItem.sessionType === 'editor' && localItem.editor && localItem.group) {
 					// Open the chat editor
-					await this.editorService.openEditor(element.editor, element.group);
-				} else if (element.sessionType === 'widget' && element.widget) {
-					this.viewsService.openView(element.id, true);
+					await this.editorService.openEditor(localItem.editor, localItem.group);
+				} else if ('sessionType' in localItem && localItem.sessionType === 'widget' && localItem.widget) {
+					this.viewsService.openView(localItem.id, true);
 				}
 			} else {
 				const ckey = this.contextKeyService.createKey('chatSessionType', element.provider.chatSessionType);
