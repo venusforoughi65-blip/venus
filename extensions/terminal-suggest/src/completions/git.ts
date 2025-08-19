@@ -88,6 +88,7 @@ const postProcessBranches =
 								description: "Current branch",
 								priority: 100,
 								icon: "⭐️", // allow-any-unicode-next-line
+								kind: "Branch",
 							};
 						} else if (parts[0] === "+") {
 							// Branch checked out in another worktree.
@@ -110,8 +111,9 @@ const postProcessBranches =
 					return {
 						name,
 						description,
-						icon: "fig://icon?type=git",
+						icon: "vscode://icon?type=git.branch",
 						priority: 75,
+						kind: "Branch",
 					};
 				})
 				.filter((suggestion) => {
