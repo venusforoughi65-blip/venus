@@ -7,16 +7,18 @@ import { CancellationToken } from '../../../../../base/common/cancellation.js';
 import { IStringDictionary } from '../../../../../base/common/collections.js';
 import { MarkdownString } from '../../../../../base/common/htmlContent.js';
 import { URI } from '../../../../../base/common/uri.js';
-import { Range } from '../../../../../editor/common/core/range.js';
 import { IConfigurationService } from '../../../../../platform/configuration/common/configuration.js';
-import { IMarkerService } from '../../../../../platform/markers/common/markers.js';
 import { IChatService } from '../../../chat/common/chatService.js';
 import { ILanguageModelsService } from '../../../chat/common/languageModels.js';
 import { ToolProgress } from '../../../chat/common/languageModelToolsService.js';
 import { ConfiguringTask, ITaskDependency, Task } from '../../../tasks/common/tasks.js';
 import { ITaskService } from '../../../tasks/common/taskService.js';
 import { ITerminalInstance } from '../../../terminal/browser/terminal.js';
-import { pollForOutputAndIdle, getOutput, racePollingOrPrompt, promptForMorePolling } from './bufferOutputPolling.js';
+import { IExecution, IPollingResult, PollingConsts } from './bufferOutputPollingTypes.js';
+import { IRange, Range } from '../../../../../editor/common/core/range.js';
+import { OutputMonitor } from './outputMonitor.js';
+import { IMarkerData } from '../../../../../platform/markers/common/markers.js';
+import { Location } from '../../../../../editor/common/languages.js';
 
 export function getTaskDefinition(id: string) {
 	const idx = id.indexOf(': ');
@@ -142,22 +144,32 @@ export async function resolveDependencyTasks(parentTask: Task, workspaceFolder: 
  * Collects output, polling duration, and idle status for all terminals.
  */
 export async function collectTerminalResults(
-	terminals: ITerminalInstance[], task: Task, languageModelsService: ILanguageModelsService, markerService: IMarkerService, chatService: IChatService, invocationContext: any, progress: ToolProgress, token: CancellationToken, isActive?: () => Promise<boolean>, dependencyTasks?: Task[]): Promise<Array<{ name: string; output: string; resources?: ILinkLocation[]; pollDurationMs: number; idle: boolean }>> {
+	terminals: ITerminalInstance[], task: Task, languageModelsService: ILanguageModelsService, taskService: ITaskService, chatService: IChatService, invocationContext: any, progress: ToolProgress, token: CancellationToken, isActive?: () => Promise<boolean>, dependencyTasks?: Task[]): Promise<Array<{ name: string; output: string; resources?: ILinkLocation[]; pollDurationMs: number; idle: boolean }>> {
 	const results: Array<{ name: string; output: string; resources?: ILinkLocation[]; pollDurationMs: number; idle: boolean }> = [];
+	if (token.isCancellationRequested) {
+		return results;
+	}
 	for (const terminal of terminals) {
 		progress.report({ message: new MarkdownString(`Checking output for \`${terminal.shellLaunchConfig.name ?? 'unknown'}\``) });
-		let outputAndIdle = await pollForOutputAndIdle({ getOutput: () => getOutput(terminal.xterm?.raw), isActive, task, dependencyTasks }, false, token, languageModelsService, markerService);
-		if (!outputAndIdle.terminalExecutionIdleBeforeTimeout) {
-			outputAndIdle = await racePollingOrPrompt(
-				() => pollForOutputAndIdle({ getOutput: () => getOutput(terminal.xterm?.raw), isActive, task, dependencyTasks }, true, token, languageModelsService, markerService),
-				() => promptForMorePolling(task._label, token, invocationContext, chatService),
-				outputAndIdle,
-				token,
-				languageModelsService,
-				markerService,
-				{ getOutput: () => getOutput(terminal.xterm?.raw), isActive, dependencyTasks },
-			);
-		}
+		const execution = {
+			getOutput: () => terminal.xterm?.getContentsAsText() ?? '',
+			isActive,
+			task,
+			terminal,
+			dependencyTasks
+		};
+		const outputMonitor = new OutputMonitor(
+			execution,
+			languageModelsService,
+			taskService,
+			taskProblemPollFn
+		);
+		const outputAndIdle = await outputMonitor.startMonitoring(
+			chatService,
+			task._label,
+			invocationContext,
+			token
+		);
 		results.push({
 			name: terminal.shellLaunchConfig.name ?? 'unknown',
 			output: outputAndIdle?.output ?? '',
@@ -169,4 +181,60 @@ export async function collectTerminalResults(
 	return results;
 }
 
-export interface ILinkLocation { uri: URI; range: Range }
+export async function taskProblemPollFn(execution: IExecution, token: CancellationToken, terminalExecutionIdleBeforeTimeout: boolean, pollStartTime: number, extendedPolling: boolean, languageModelsService: Pick<ILanguageModelsService, 'selectLanguageModels' | 'sendChatRequest'>, taskService: ITaskService): Promise<IPollingResult | undefined> {
+	if (token.isCancellationRequested) {
+		return;
+	}
+	if (execution.task) {
+		const data: Map<string, { resources: URI[]; markers: IMarkerData[] }> | undefined = taskService.getTaskProblems(execution.terminal.instanceId);
+		if (data) {
+			// Problem matchers exist for this task
+			const problemList: string[] = [];
+			const resultResources: ILinkLocation[] = [];
+			for (const [owner, { resources, markers }] of data.entries()) {
+				for (let i = 0; i < markers.length; i++) {
+					const uri: URI | undefined = resources[i];
+					const marker = markers[i];
+					console.log('marker found', marker.message);
+					resultResources.push({
+						uri,
+						range: marker.startLineNumber !== undefined && marker.startColumn !== undefined && marker.endLineNumber !== undefined && marker.endColumn !== undefined
+							? new Range(marker.startLineNumber, marker.startColumn, marker.endLineNumber, marker.endColumn)
+							: undefined
+					});
+					const label: string = uri ? uri.path.split('/').pop() ?? uri.toString() : '';
+					const message = marker.message ?? '';
+					problemList.push(`Problem: ${message} in ${label} coming from ${owner}`);
+				}
+			}
+			if (problemList.length === 0) {
+				return { terminalExecutionIdleBeforeTimeout: true, output: 'The task succeeded with no problems.', pollDurationMs: Date.now() - pollStartTime + (extendedPolling ? PollingConsts.FirstPollingMaxDuration : 0) };
+			}
+			return {
+				terminalExecutionIdleBeforeTimeout: true,
+				output: problemList.join('\n'),
+				resources: resultResources,
+				pollDurationMs: Date.now() - pollStartTime + (extendedPolling ? PollingConsts.FirstPollingMaxDuration : 0)
+			};
+		}
+	}
+	throw new Error('Polling failed');
+}
+
+export function toolResultDetailsFromResponse(terminalResults: { output: string; resources?: ILinkLocation[] }[]): ((URI | Location)[]) {
+	return Array.from(new Map(
+		terminalResults
+			.flatMap(r =>
+				r.resources?.filter(res => res.uri).map(res => {
+					const range = res.range;
+					const item = range !== undefined ? { uri: res.uri, range } : res.uri;
+					const key = range !== undefined
+						? `${res.uri.toString()}-${range.toString()}`
+						: `${res.uri.toString()}`;
+					return [key, item] as [string, URI | Location];
+				}) ?? []
+			)
+	).values());
+}
+
+export interface ILinkLocation { uri: URI; range?: IRange }

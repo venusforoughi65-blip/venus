@@ -12,13 +12,10 @@ import { ILanguageModelsService } from '../../../../../chat/common/languageModel
 import { CountTokensCallback, IPreparedToolInvocation, IToolData, IToolImpl, IToolInvocation, IToolInvocationPreparationContext, IToolResult, ToolDataSource, ToolProgress } from '../../../../../chat/common/languageModelToolsService.js';
 import { ITaskService, ITaskSummary, Task, TasksAvailableContext } from '../../../../../tasks/common/taskService.js';
 import { ITerminalService } from '../../../../../terminal/browser/terminal.js';
-import { collectTerminalResults, getTaskDefinition, getTaskForTool, resolveDependencyTasks } from '../../taskHelpers.js';
+import { collectTerminalResults, getTaskDefinition, getTaskForTool, resolveDependencyTasks, toolResultDetailsFromResponse } from '../../taskHelpers.js';
 import { MarkdownString } from '../../../../../../../base/common/htmlContent.js';
 import { IConfigurationService } from '../../../../../../../platform/configuration/common/configuration.js';
 import { Codicon } from '../../../../../../../base/common/codicons.js';
-import { IMarkerService } from '../../../../../../../platform/markers/common/markers.js';
-import { URI } from '../../../../../../../base/common/uri.js';
-import { Location } from '../../../../../../../editor/common/languages.js';
 
 type RunTaskToolClassification = {
 	taskId: { classification: 'SystemMetaData'; purpose: 'FeatureInsight'; comment: 'The ID of the task.' };
@@ -46,8 +43,7 @@ export class RunTaskTool implements IToolImpl {
 		@ITerminalService private readonly _terminalService: ITerminalService,
 		@ILanguageModelsService private readonly _languageModelsService: ILanguageModelsService,
 		@IChatService private readonly _chatService: IChatService,
-		@IConfigurationService private readonly _configurationService: IConfigurationService,
-		@IMarkerService private readonly _markerService: IMarkerService
+		@IConfigurationService private readonly _configurationService: IConfigurationService
 	) { }
 
 	async invoke(invocation: IToolInvocation, _countTokens: CountTokensCallback, _progress: ToolProgress, token: CancellationToken): Promise<IToolResult> {
@@ -85,7 +81,7 @@ export class RunTaskTool implements IToolImpl {
 			terminals,
 			task,
 			this._languageModelsService,
-			this._markerService,
+			this._tasksService,
 			this._chatService,
 			invocation.context!,
 			_progress,
@@ -103,18 +99,7 @@ export class RunTaskTool implements IToolImpl {
 
 		const details = terminalResults.map(r => `Terminal: ${r.name}\nOutput:\n${r.output}`);
 		const uniqueDetails = Array.from(new Set(details)).join('\n\n');
-		const toolResultDetails = Array.from(new Map(
-			terminalResults
-				.flatMap(r =>
-					r.resources?.filter(res => res.uri).map(res => {
-						const range = res.range;
-						const item = range !== undefined ? { uri: res.uri, range } : res.uri;
-						const key = range !== undefined
-							? `${res.uri.toString()}-${range.toString()}`
-							: `${res.uri.toString()}`;
-						return [key, item] as [string, URI | Location];
-					}) ?? []
-				)).values());
+		const toolResultDetails = toolResultDetailsFromResponse(terminalResults);
 
 		let resultSummary = '';
 		if (result?.exitCode) {
@@ -129,7 +114,7 @@ export class RunTaskTool implements IToolImpl {
 		return {
 			content: [{ kind: 'text', value: uniqueDetails }],
 			toolResultMessage: new MarkdownString(resultSummary),
-			toolResultDetails
+			toolResultDetails: toolResultDetails
 		};
 	}
 

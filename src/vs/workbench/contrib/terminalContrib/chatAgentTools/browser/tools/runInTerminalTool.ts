@@ -4,10 +4,8 @@
  *--------------------------------------------------------------------------------------------*/
 
 import type { IMarker as IXtermMarker } from '@xterm/xterm';
-import { asArray } from '../../../../../../base/common/arrays.js';
 import { timeout } from '../../../../../../base/common/async.js';
 import { CancellationToken } from '../../../../../../base/common/cancellation.js';
-import { Codicon } from '../../../../../../base/common/codicons.js';
 import { CancellationError } from '../../../../../../base/common/errors.js';
 import { MarkdownString, type IMarkdownString } from '../../../../../../base/common/htmlContent.js';
 import { Disposable, DisposableStore } from '../../../../../../base/common/lifecycle.js';
@@ -42,6 +40,10 @@ import { generateAutoApproveActions, isPowerShell } from '../runInTerminalHelper
 import { RunInTerminalToolTelemetry } from '../runInTerminalToolTelemetry.js';
 import { splitCommandLineIntoSubCommands } from '../subCommands.js';
 import { ShellIntegrationQuality, ToolTerminalCreator, type IToolTerminal } from '../toolTerminalCreator.js';
+import { Codicon } from '../../../../../../base/common/codicons.js';
+import { asArray } from '../../../../../../base/common/arrays.js';
+import { ILanguageModelsService } from '../../../../chat/common/languageModels.js';
+import { ITaskService } from '../../../../tasks/common/taskService.js';
 
 const TERMINAL_SESSION_STORAGE_KEY = 'chat.terminalSessions';
 
@@ -165,6 +167,8 @@ export class RunInTerminalTool extends Disposable implements IToolImpl {
 		@ITerminalService private readonly _terminalService: ITerminalService,
 		@IRemoteAgentService private readonly _remoteAgentService: IRemoteAgentService,
 		@IChatService private readonly _chatService: IChatService,
+		@ILanguageModelsService private readonly _languageModelsService: ILanguageModelsService,
+		@ITaskService private readonly _taskService: ITaskService
 	) {
 		super();
 
@@ -402,7 +406,6 @@ export class RunInTerminalTool extends Disposable implements IToolImpl {
 			}
 			inputUserSigint ||= data === '\x03';
 		}));
-
 		if (args.isBackground) {
 			let outputAndIdle: { terminalExecutionIdleBeforeTimeout: boolean; output: string; pollDurationMs?: number; modelOutputEvalResponse?: string } | undefined = undefined;
 			let outputMonitor: OutputMonitor | undefined = undefined;
@@ -412,7 +415,7 @@ export class RunInTerminalTool extends Disposable implements IToolImpl {
 				const execution = new BackgroundTerminalExecution(toolTerminal.instance, xterm, command);
 				RunInTerminalTool._backgroundExecutions.set(termId, execution);
 
-				outputMonitor = this._instantiationService.createInstance(OutputMonitor, execution);
+				outputMonitor = this._instantiationService.createInstance(OutputMonitor, execution, this._languageModelsService, this._taskService, undefined);
 				store.add(outputMonitor);
 
 				outputAndIdle = await outputMonitor.startMonitoring(this._chatService, command, invocation.context!, token);
@@ -442,7 +445,7 @@ export class RunInTerminalTool extends Disposable implements IToolImpl {
 					toolResultMessage: toolResultMessage ? new MarkdownString(toolResultMessage) : undefined,
 					content: [{
 						kind: 'text',
-						value: resultText,
+						value: resultText
 					}]
 				};
 			} catch (e) {
@@ -696,7 +699,7 @@ export class RunInTerminalTool extends Disposable implements IToolImpl {
 			// Clean up any background executions associated with this session
 			const terminalToRemove: string[] = [];
 			for (const [termId, execution] of RunInTerminalTool._backgroundExecutions.entries()) {
-				if (execution.instance === toolTerminal.instance) {
+				if (execution.terminal === toolTerminal.instance) {
 					execution.dispose();
 					terminalToRemove.push(termId);
 				}
@@ -777,16 +780,15 @@ export class RunInTerminalTool extends Disposable implements IToolImpl {
 
 class BackgroundTerminalExecution extends Disposable {
 	private _startMarker?: IXtermMarker;
-
 	constructor(
-		readonly instance: ITerminalInstance,
+		readonly terminal: ITerminalInstance,
 		private readonly _xterm: XtermTerminal,
 		private readonly _commandLine: string
 	) {
 		super();
 
 		this._startMarker = this._register(this._xterm.raw.registerMarker());
-		this.instance.runCommand(this._commandLine, true);
+		this.terminal.runCommand(this._commandLine, true);
 	}
 	getOutput(): string {
 		return getOutput(this._xterm?.raw, this._startMarker);
